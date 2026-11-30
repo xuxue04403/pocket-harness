@@ -158,3 +158,8 @@ probe/_to_send*
 probe/_ours_qr.png
 probe/_ref_qr.png
 probe/_darttmp/
+
+# 模拟器与 Gradle 的本地 home（与本机路径绑定，不入库）
+probe/_emu-home/
+probe/_gradle/
+
