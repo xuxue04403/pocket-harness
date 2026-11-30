@@ -163,3 +163,6 @@ probe/_darttmp/
 probe/_emu-home/
 probe/_gradle/
 
+probe/_wsdump.json
+probe/_sp.json
+
