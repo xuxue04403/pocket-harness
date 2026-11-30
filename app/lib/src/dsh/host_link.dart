@@ -111,6 +111,84 @@ class SessionSummary {
   }
 }
 
+/// One project as the desktop sidebar knows it: a folder people keep sessions
+/// in, plus every session filed under it.
+///
+/// This is the missing half of the session list. `session/list` answers with
+/// every record the Host ever made — a thousand rows on the machine this was
+/// written against — while the desktop draws only the ones a workspace holds.
+/// Filtering the flat list by hand could never match it: 551 of those rows
+/// belong to no workspace at all, and none of them appear on the computer.
+class Workspace {
+  const Workspace({
+    required this.workspaceId,
+    this.sessionIds = const [],
+    this.path = '',
+    this.title = '',
+  });
+
+  final String workspaceId;
+  final String path;
+  final String title;
+
+  /// Sessions filed here, in no particular order, and possibly with repeats.
+  final List<String> sessionIds;
+
+  static Workspace? fromJson(Object? value) {
+    if (value is! Map<String, Object?>) return null;
+    final id = value['workspaceId'];
+    if (id is! String || id.isEmpty) return null;
+    final ids = value['sessionIds'];
+    return Workspace(
+      workspaceId: id,
+      path: value['path'] is String ? value['path'] as String : '',
+      title: value['title'] is String ? value['title'] as String : '',
+      sessionIds: ids is List ? [for (final item in ids) if (item is String) item] : const [],
+    );
+  }
+}
+
+/// What the desktop groups its sidebar by, as one snapshot.
+///
+/// `workspace/follow` opens with a `baseline` frame carrying this, then sends
+/// deltas; the phone only needs the opening frame, because it re-reads both
+/// this and the session list on every refresh.
+class WorkspaceCatalog {
+  const WorkspaceCatalog({this.workspaces = const [], this.archived = const {}});
+
+  /// What to use when the Host does not answer the stream at all: an older
+  /// plugin has no `workspace/follow`, and an empty catalog makes the phone
+  /// fall back to its own rule instead of showing nothing.
+  static const WorkspaceCatalog empty = WorkspaceCatalog();
+
+  final List<Workspace> workspaces;
+
+  /// Sessions the person archived. The desktop hides these by default, and the
+  /// Host still reports them in `session/list`.
+  final Set<String> archived;
+
+  bool get isEmpty => workspaces.isEmpty;
+
+  /// Every session any workspace holds, for the "is this row even mine" test.
+  Set<String> get assigned => {
+    for (final workspace in workspaces) ...workspace.sessionIds,
+  };
+
+  static WorkspaceCatalog fromJson(Object? value) {
+    if (value is! Map<String, Object?>) return WorkspaceCatalog.empty;
+    final items = value['items'];
+    final archived = value['archivedSessionIds'];
+    return WorkspaceCatalog(
+      workspaces: items is List
+          ? [for (final item in items) ?Workspace.fromJson(item)]
+          : const [],
+      archived: archived is List
+          ? {for (final item in archived) if (item is String) item}
+          : const {},
+    );
+  }
+}
+
 /// One agent preset the Host offers for new sessions.
 class AgentPreset {
   const AgentPreset({
@@ -1177,10 +1255,53 @@ class HostLink {
     return summaries;
   }
 
+  /// The workspaces this Host files its sessions under.
+  ///
+  /// Comes from the `workspace/follow` stream rather than a call: the desktop
+  /// keeps that stream open and applies deltas, but the opening frame already
+  /// carries the whole catalog, which is all this needs. A Host that does not
+  /// understand the endpoint throws while opening the stream; that is not fatal
+  /// — the caller falls back to listing by directory — so the error is caught
+  /// here rather than at every call site.
+  Future<WorkspaceCatalog> workspaces() async {
+    // The args are passed through untouched: this endpoint takes no `request`
+    // wrapper. Wrapping them makes the Host answer without a stream id.
+    final stream = _client.openStream(
+      'workspace/follow',
+      const <String, Object?>{},
+      timeout: const Duration(seconds: 8),
+    );
+    try {
+      await for (final frame in stream) {
+        if (frame['type'] == 'baseline') {
+          return WorkspaceCatalog.fromJson(frame['value']);
+        }
+      }
+    } on Object {
+      return WorkspaceCatalog.empty;
+    }
+    return WorkspaceCatalog.empty;
+  }
+
   /// Creates a fresh session, optionally in [cwd] and with an agent preset.
-  Future<String> createSession({String? cwd, String? agentPreset}) async {
+  ///
+  /// [workspaceId] is what files the session under a project. A session created
+  /// with only a `cwd` is a stray: the desktop's sidebar never draws it, because
+  /// the sidebar lists workspace members. Omitting the id on a Host that knows
+  /// workspaces is how the phone used to make sessions that existed here and
+  /// nowhere on the computer.
+  Future<String> createSession({
+    String? cwd,
+    String? agentPreset,
+    String? workspaceId,
+  }) async {
     final value = await _client.rpc.call('session/create', {
-      'request': {'cwd': ?cwd, 'agentPreset': ?agentPreset},
+      'request': {
+        // The desktop sends one or the other, never both: a workspace already
+        // knows its folder.
+        if (workspaceId != null) 'workspaceId': workspaceId else 'cwd': ?cwd,
+        'agentPreset': ?agentPreset,
+      },
     });
     final id = value['sessionId'];
     if (id is! String || id.isEmpty) throw StateError('the Host did not return a session id');

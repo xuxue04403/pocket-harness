@@ -42,6 +42,18 @@ class _SessionsPageState extends State<SessionsPage> {
   /// path each time is the common annoyance this removes.
   String? _lastCwd;
 
+  /// The project the newest session belongs to, offered as the default for the
+  /// next one. This is also what keeps a phone-made session visible on the
+  /// computer: only workspace members are.
+  String? _lastWorkspaceId;
+
+  /// The workspaces this Host files sessions under.
+  ///
+  /// Held rather than fetched per build so a refresh does not pay for the
+  /// baseline stream twice, and so the new-session sheet can offer the same
+  /// projects the tree shows. Empty on a Host that has none or does not answer.
+  WorkspaceCatalog _catalog = WorkspaceCatalog.empty;
+
   /// The last session this page opened.
   ///
   /// It is what keeps a just-created placeholder visible: a blank session only
@@ -87,7 +99,16 @@ class _SessionsPageState extends State<SessionsPage> {
       _link = null;
       _error = null;
     });
-    if (previous != null) unawaitedClose(previous);
+    if (previous != null) {
+      // Await the close before dialing: the relay admits one client per room, and
+      // a fresh dial that races the old socket's close is refused with "the relay
+      // closed before the peer arrived" — a reconnect that looks like a failure.
+      try {
+        await previous.close();
+      } on Object {
+        // A link that already died has nothing left to release.
+      }
+    }
     try {
       final identity = await widget.store.identity();
       final link = await HostLink.connect(_ticket ?? widget.ticket, identity);
@@ -103,24 +124,25 @@ class _SessionsPageState extends State<SessionsPage> {
         _link = link;
       });
       await _adoptRefreshedTicket(link);
-      // `session/list` carries every record the Host ever made, seed rows and
-      // abandoned ones included: a folder the desktop shows one session for
-      // came back as nine here. Show what the sidebar shows.
+      // Which sessions belong to a project at all. `session/list` carries every
+      // record the Host ever made, seed rows and abandoned ones included: a
+      // folder the desktop shows one session for came back as nine here, and
+      // 551 rows belonged to no project the desktop draws. Show what the
+      // sidebar shows.
+      final catalog = await link.workspaces();
+      if (!mounted) return const [];
+      _catalog = catalog;
       final sessions = sessionsWorthShowing(
         await link.sessions(),
         currentSessionId: _currentSessionId,
+        catalog: catalog,
       );
-      _seedCollapsed(sessions);
+      _seedCollapsed(sessions, catalog);
       // Kept for the search page, which labels a hit with the title a person
       // knows rather than a session id.
       _loaded = sessions;
       setState(() => _last = sessions);
-      for (final session in sessions) {
-        if (session.cwd != null && session.cwd!.isNotEmpty) {
-          _lastCwd = session.cwd;
-          break;
-        }
-      }
+      _rememberLast(sessions, catalog);
       return sessions;
     } on Object catch (error) {
       if (mounted) setState(() => _error = _describe(error));
@@ -154,10 +176,10 @@ class _SessionsPageState extends State<SessionsPage> {
   /// same wall of titles the grouping was meant to remove, only indented, so
   /// the page opens as a compact project index. This runs once per page, so a
   /// later refresh does not fold what the person just opened.
-  void _seedCollapsed(List<SessionSummary> sessions) {
+  void _seedCollapsed(List<SessionSummary> sessions, WorkspaceCatalog catalog) {
     if (_seeded) return;
     _seeded = true;
-    _collapsed.addAll(projectsFoldedOnOpen(groupSessionsByProject(sessions)));
+    _collapsed.addAll(projectsFoldedOnOpen(sessionTree(sessions, catalog)));
   }
 
   /// Turns a transport failure into something a person can act on.
@@ -205,19 +227,17 @@ class _SessionsPageState extends State<SessionsPage> {
   /// the same way on every retry.
   Future<bool> _relist(HostLink link) async {
     try {
+      final catalog = await link.workspaces();
       final sessions = sessionsWorthShowing(
         await link.sessions(),
         currentSessionId: _currentSessionId,
+        catalog: catalog,
       );
       if (!mounted) return true;
-      _seedCollapsed(sessions);
+      _catalog = catalog;
+      _seedCollapsed(sessions, catalog);
       _loaded = sessions;
-      for (final session in sessions) {
-        if (session.cwd != null && session.cwd!.isNotEmpty) {
-          _lastCwd = session.cwd;
-          break;
-        }
-      }
+      _rememberLast(sessions, catalog);
       setState(() {
         _error = null;
         _last = sessions;
@@ -226,6 +246,24 @@ class _SessionsPageState extends State<SessionsPage> {
     } on Object {
       if (mounted) setState(() => _link = null);
       return false;
+    }
+  }
+
+  /// Remembers where the newest session lives, for the next "new session".
+  void _rememberLast(List<SessionSummary> sessions, WorkspaceCatalog catalog) {
+    for (final session in sessions) {
+      if (session.cwd != null && session.cwd!.isNotEmpty) {
+        _lastCwd = session.cwd;
+        break;
+      }
+    }
+    if (catalog.workspaces.isEmpty || sessions.isEmpty) return;
+    final newest = sessions.first.sessionId;
+    for (final workspace in catalog.workspaces) {
+      if (workspace.sessionIds.contains(newest)) {
+        _lastWorkspaceId = workspace.workspaceId;
+        return;
+      }
     }
   }
 
@@ -238,13 +276,24 @@ class _SessionsPageState extends State<SessionsPage> {
     final choice = await showNewSessionSheet(
       context,
       presets: link.presets,
+      workspaces: _catalog.workspaces,
       initialCwd: _lastCwd,
+      initialWorkspaceId: _lastWorkspaceId,
     );
     if (choice == null || !mounted) return;
     try {
-      final id = await link.createSession(cwd: choice.cwd, agentPreset: choice.agentPreset);
+      final id = await link.createSession(
+        cwd: choice.cwd,
+        agentPreset: choice.agentPreset,
+        workspaceId: choice.workspaceId,
+      );
       if (!mounted) return;
-      await _open(id, choice.cwd == null ? '新建会话' : basename(choice.cwd!), cwd: choice.cwd);
+      final label = choice.workspaceLabel;
+      await _open(
+        id,
+        label == null || label.isEmpty ? '新建会话' : basename(label),
+        cwd: label,
+      );
       _refresh();
     } on Object catch (error) {
       messenger.showSnackBar(SnackBar(content: Text(_describe(error))));
@@ -399,7 +448,7 @@ class _SessionsPageState extends State<SessionsPage> {
           if (sessions.isEmpty) {
             return _NoSessions(onCreate: _link == null ? null : _create);
           }
-          final groups = groupSessionsByProject(sessions);
+          final groups = sessionTree(sessions, _catalog);
           return RefreshIndicator(
             onRefresh: _refresh,
             child: ListView.builder(
@@ -481,7 +530,7 @@ class _ProjectSection extends StatelessWidget {
                 ),
                 const SizedBox(width: 2),
                 Icon(
-                  group.key.isEmpty ? Icons.inbox_outlined : Icons.folder_outlined,
+                  group.detail.isEmpty ? Icons.folder_outlined : Icons.workspaces_outline,
                   size: 18,
                   color: palette.primary,
                 ),
@@ -496,14 +545,17 @@ class _ProjectSection extends StatelessWidget {
                     ),
                   ),
                 ),
-                // The parent path rides on the header instead of taking a row of
-                // its own: two projects can share a folder name ("src", "app"),
-                // and the tail of the path is enough to tell them apart.
-                if (group.key.isNotEmpty) ...[
+                // The path rides on the header instead of taking a row of its
+                // own. A workspace is already named by its title, so the whole
+                // path earns the space; a bare folder has no title to show and
+                // only needs the tail to tell same-named folders apart.
+                if (group.detail.isNotEmpty) ...[
                   const SizedBox(width: 6),
                   Flexible(
                     child: Text(
-                      _parentPath(group.key),
+                      group.title.isEmpty
+                          ? _parentPath(group.detail)
+                          : group.detail,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: theme.textTheme.labelSmall?.copyWith(

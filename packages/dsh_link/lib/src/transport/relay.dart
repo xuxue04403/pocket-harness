@@ -5,6 +5,19 @@ import 'dart:typed_data';
 import '../wire/codec.dart';
 import 'secure_channel.dart';
 
+/// The relay closed the socket before the Host arrived in the room.
+///
+/// The relay admits one client per room, so a dial that lands while the socket
+/// from the link that just closed is still in that slot is closed instead of
+/// paired. That is a reconnect racing its own close, not a broken Host, which is
+/// why [LinkClient] retries it once rather than showing an error.
+class RelayRoomBusyError implements Exception {
+  const RelayRoomBusyError();
+
+  @override
+  String toString() => 'the relay closed before the peer arrived';
+}
+
 /// A byte pipe to the Host that goes through a relay instead of the LAN.
 ///
 /// The relay only knows a room name and a shared token; it copies opaque bytes.
@@ -21,7 +34,7 @@ class RelayTransport implements FrameTransport {
       },
       onDone: () {
         if (!_ready.isCompleted) {
-          _ready.completeError(StateError('the relay closed before the peer arrived'));
+          _ready.completeError(const RelayRoomBusyError());
         }
         _fail(StateError('the relay closed the connection'));
       },

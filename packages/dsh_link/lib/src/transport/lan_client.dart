@@ -74,10 +74,13 @@ class LinkClient {
 
   /// Connects, proves the pairing secret, then finishes the Noise handshake.
   ///
-  /// LAN endpoints are tried first and a relay is the fallback, because a direct
-  /// socket is faster and does not depend on a third party being up. [connectionId]
-  /// is generated when omitted; the Host records it, so passing one is useful for
-  /// tracing a specific attempt through Host logs.
+  /// Every address is dialed at once and the first handshake to finish wins; the
+  /// rest are closed. Sequentially, a phone that carried its ticket to another
+  /// network had to sit out a full timeout on the LAN address it could no longer
+  /// reach *before* the relay was even tried, which is what "connecting" looked
+  /// like for thirty seconds. [connectionId] is generated when omitted; the Host
+  /// records it, so passing one is useful for tracing a specific attempt through
+  /// Host logs.
   static Future<LinkClient> connect(
     PairingTicket ticket,
     DeviceIdentity identity, {
@@ -87,40 +90,90 @@ class LinkClient {
     bool heartbeat = true,
   }) async {
     final connection = connectionId ?? newDeviceId();
-    final errors = <Object>[];
+    final attempts = <Future<LinkClient>>[];
     for (final endpoint in ticket.lanEndpoints) {
       final parsed = parseEndpoint(endpoint);
       if (parsed == null) continue;
       final (host, port) = parsed;
-      try {
-        return await _connectLan(ticket, identity, connection, host, port, timeout, heartbeat);
-      } on LinkRefusedError {
-        // A refusal is the Host's answer, not an unreachable endpoint: every
-        // address in the ticket reaches the same Host, so asking the next one
-        // would only produce a misleading socket error on top of it.
-        rethrow;
-      } catch (error) {
-        errors.add(error);
-      }
+      // A LAN socket answers in milliseconds or not at all, so the full budget
+      // only slows down the relay that is already dialing beside it.
+      final lanTimeout = timeout < _lanBudget ? timeout : _lanBudget;
+      attempts.add(_connectLan(ticket, identity, connection, host, port, lanTimeout, heartbeat));
     }
     if (ticket.hasRelay) {
-      try {
-        return await _connectRelay(ticket, identity, connection, relayTimeout, heartbeat);
-      } on LinkRefusedError {
-        rethrow;
-      } catch (error) {
-        errors.add(error);
-      }
+      attempts.add(_connectRelayWithRetry(ticket, identity, connection, relayTimeout, heartbeat));
     }
-    if (errors.isEmpty) {
+    if (attempts.isEmpty) {
       throw StateError(
         ticket.hasRelay
             ? 'the pairing code lists no usable LAN or relay endpoint'
             : 'the pairing code lists no usable LAN endpoint',
       );
     }
-    if (errors.length == 1) throw errors.first;
-    throw StateError('no endpoint answered: ${errors.join('; ')}');
+
+    final settled = Completer<LinkClient>();
+    final errors = <Object>[];
+    var outstanding = attempts.length;
+    for (final attempt in attempts) {
+      attempt.then(
+        (link) {
+          // Late winners and losers both end up here: exactly one link survives,
+          // and every other socket closes so it does not hold a Host slot.
+          if (settled.isCompleted) {
+            unawaited(link.close());
+            return;
+          }
+          settled.complete(link);
+        },
+        onError: (Object error, StackTrace _) {
+          // A refusal is the Host's answer, not an unreachable endpoint: every
+          // address in the ticket reaches the same Host, so the remaining dials
+          // would only pile socket errors on top of the real reason.
+          if (error is LinkRefusedError) {
+            if (!settled.isCompleted) settled.completeError(error);
+            return;
+          }
+          errors.add(error);
+          outstanding -= 1;
+          if (outstanding == 0 && !settled.isCompleted) {
+            settled.completeError(_noEndpoint(errors));
+          }
+        },
+      );
+    }
+    return settled.future;
+  }
+
+  /// How long one LAN address may take before the relay beside it wins.
+  static const Duration _lanBudget = Duration(seconds: 3);
+
+  /// How long to wait before asking a relay room that was still busy again.
+  static const Duration _relayRetryDelay = Duration(milliseconds: 700);
+
+  static Object _noEndpoint(List<Object> errors) {
+    if (errors.length == 1) return errors.first;
+    return StateError('no endpoint answered: ${errors.join('; ')}');
+  }
+
+  /// Dials the relay, retrying once when the room still held the last client.
+  ///
+  /// The relay keeps one client per room. Closing a link and immediately dialing
+  /// the same room therefore races that close: the fresh socket is refused, which
+  /// a person sees as "the relay closed before the peer arrived" on a connection
+  /// that would have worked a heartbeat later.
+  static Future<LinkClient> _connectRelayWithRetry(
+    PairingTicket ticket,
+    DeviceIdentity identity,
+    String connectionId,
+    Duration timeout,
+    bool heartbeat,
+  ) async {
+    try {
+      return await _connectRelay(ticket, identity, connectionId, timeout, heartbeat);
+    } on RelayRoomBusyError {
+      await Future<void>.delayed(_relayRetryDelay);
+      return _connectRelay(ticket, identity, connectionId, timeout, heartbeat);
+    }
   }
 
   static Future<LinkClient> _connectLan(

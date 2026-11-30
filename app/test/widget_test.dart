@@ -265,6 +265,109 @@ void main() {
     });
   });
 
+  group('groupSessionsByWorkspace', () {
+    SessionSummary session(String id, String? cwd, int updatedAt, {bool running = false}) =>
+        SessionSummary(
+          sessionId: id,
+          title: id,
+          updatedAt: DateTime.fromMillisecondsSinceEpoch(updatedAt),
+          running: running,
+          cwd: cwd,
+        );
+
+    Workspace workspace(String id, String path, List<String> ids, {String title = ''}) =>
+        Workspace(workspaceId: id, path: path, title: title, sessionIds: ids);
+
+    test('draws only the sessions a workspace holds', () {
+      // The reported shape: the phone listed 14 rows in one folder where the
+      // desktop listed 3, and the extra ones belonged to no project at all.
+      final groups = groupSessionsByWorkspace(
+        [
+          session('filed', r'D:\IDE\dsh-bot', 3000),
+          session('stray', r'D:\IDE\dsh-bot', 2000),
+        ],
+        WorkspaceCatalog(
+          workspaces: [workspace('w1', r'D:\IDE\dsh-bot', ['filed'])],
+        ),
+      );
+
+      expect(groups.single.sessions.map((s) => s.sessionId), ['filed']);
+    });
+
+    test('keeps the order the sidebar uses, newest project first', () {
+      final groups = groupSessionsByWorkspace(
+        [
+          session('a', r'D:\one', 1000),
+          session('b', r'D:\two', 9000),
+        ],
+        WorkspaceCatalog(
+          workspaces: [
+            workspace('w1', r'D:\one', ['a']),
+            workspace('w2', r'D:\two', ['b']),
+          ],
+        ),
+      );
+
+      expect(groups.map((group) => group.key), ['w2', 'w1']);
+    });
+
+    test('does not draw the same session twice when an id repeats', () {
+      // `workspace.json` can carry a duplicate id for one folder; a row drawn
+      // twice would also be a duplicate key in the list.
+      final groups = groupSessionsByWorkspace(
+        [session('a', r'D:\one', 1000)],
+        WorkspaceCatalog(
+          workspaces: [workspace('w1', r'D:\one', ['a', 'a'])],
+        ),
+      );
+
+      expect(groups.single.sessions, hasLength(1));
+    });
+
+    test('drops a workspace with nothing left to show', () {
+      final groups = groupSessionsByWorkspace(
+        [session('a', r'D:\one', 1000)],
+        WorkspaceCatalog(
+          workspaces: [
+            workspace('w1', r'D:\one', ['a']),
+            workspace('w2', r'D:\two', ['missing']),
+          ],
+        ),
+      );
+
+      expect(groups.map((group) => group.key), ['w1']);
+    });
+
+    test('labels a section with the project title, falling back to the folder', () {
+      final groups = groupSessionsByWorkspace(
+        [session('a', r'D:\IDE\dsh-bot', 1000)],
+        WorkspaceCatalog(
+          workspaces: [
+            workspace('w1', r'D:\IDE\dsh-bot', ['a'], title: 'Pocket Harness'),
+            workspace('w2', r'D:\IDE\UU', []),
+          ],
+        ),
+      );
+
+      expect(groups.single.label, 'Pocket Harness');
+      expect(groups.single.detail, r'D:\IDE\dsh-bot');
+    });
+
+    test('falls back to directories when the Host has no workspaces', () {
+      // An older plugin answers nothing at all; the phone still has to list
+      // something, and a folder is the only structure there is.
+      final groups = sessionTree(
+        [
+          session('a', r'D:\IDE\dsh-bot', 1000),
+          session('b', r'D:\IDE\UU', 900),
+        ],
+        WorkspaceCatalog.empty,
+      );
+
+      expect(groups.map((group) => group.label), ['dsh-bot', 'UU']);
+    });
+  });
+
   group('groupSessionsByProject', () {
     SessionSummary session(String id, String? cwd, int updatedAt, {bool running = false}) =>
         SessionSummary(
@@ -439,6 +542,102 @@ void main() {
 
     test('returns an empty list unchanged', () {
       expect(sessionsWorthShowing(const []), isEmpty);
+    });
+  });
+
+  group('sessionsWorthShowing with workspaces', () {
+    SessionSummary row(
+      String id, {
+      bool blank = false,
+      int? lastPromptAt,
+      String? origin,
+    }) => SessionSummary(
+      sessionId: id,
+      title: id,
+      updatedAt: DateTime.fromMillisecondsSinceEpoch(1000),
+      running: false,
+      blank: blank,
+      lastPromptAt: lastPromptAt == null
+          ? null
+          : DateTime.fromMillisecondsSinceEpoch(lastPromptAt),
+      origin: origin,
+    );
+
+    WorkspaceCatalog catalog({Set<String> archived = const {}, List<List<String>> groups = const []}) =>
+        WorkspaceCatalog(
+          workspaces: [
+            for (var i = 0; i < groups.length; i++)
+              Workspace(
+                workspaceId: 'w$i',
+                path: 'D:\\project$i',
+                sessionIds: groups[i],
+              ),
+          ],
+          archived: archived,
+        );
+
+    test('hides a session that belongs to no project', () {
+      // 551 of the 1063 rows on the live Host were like this, and the desktop
+      // drew none of them: they are what made the phone's tree not match.
+      final shown = sessionsWorthShowing(
+        [row('filed', lastPromptAt: 5000), row('stray', lastPromptAt: 6000)],
+        catalog: catalog(groups: [
+          ['filed'],
+        ]),
+      );
+
+      expect(shown.map((session) => session.sessionId), ['filed']);
+    });
+
+    test('hides an archived session even though it is filed', () {
+      final shown = sessionsWorthShowing(
+        [row('filed', lastPromptAt: 5000)],
+        catalog: catalog(
+          archived: {'filed'},
+          groups: [
+            ['filed'],
+          ],
+        ),
+      );
+
+      expect(shown, isEmpty);
+    });
+
+    test('still drops subagents and blank shells', () {
+      final shown = sessionsWorthShowing(
+        [
+          row('mine', lastPromptAt: 5000),
+          row('child', lastPromptAt: 6000, origin: 'subagent'),
+          row('shell', blank: true),
+        ],
+        catalog: catalog(groups: [
+          ['mine', 'child', 'shell'],
+        ]),
+      );
+
+      expect(shown.map((session) => session.sessionId), ['mine']);
+    });
+
+    test('ignores "somebody sent a message" once membership decides', () {
+      // A filed session with no prompt is still a row on the desktop, so the
+      // phone must not apply its older rule on top of membership.
+      final shown = sessionsWorthShowing(
+        [row('filed')],
+        catalog: catalog(groups: [
+          ['filed'],
+        ]),
+      );
+
+      expect(shown.map((session) => session.sessionId), ['filed']);
+    });
+
+    test('keeps the old rule when the Host lists no workspaces', () {
+      final shown = sessionsWorthShowing(
+        [row('used', lastPromptAt: 5000), row('never')],
+        catalog: WorkspaceCatalog.empty,
+      );
+
+      expect(shown.map((session) => session.sessionId), ['used']);
     });
   });
 

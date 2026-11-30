@@ -139,6 +139,20 @@ void main() {
     final seen = await link.openStream('test/count', {'count': 4}).map((event) => event['index']).toList();
     expect(seen, [0, 1, 2, 3]);
   });
+
+  test('reconnects straight after the previous link closed', () async {
+    if (!_available()) return;
+    final identity = _identity(File('${identityDir.path}/identity.txt'));
+    var link = await LinkClient.connect(ticket, identity, timeout: const Duration(seconds: 20));
+    expect(link.route, LinkRoute.relay);
+    // The relay admits one client per room, so this dial races the close of the
+    // link before it — the reconnect a person triggers by pulling to refresh.
+    for (var round = 0; round < 3; round += 1) {
+      await link.close();
+      link = await LinkClient.connect(ticket, identity, timeout: const Duration(seconds: 20));
+    }
+    await link.close();
+  });
 }
 
 /// Reuses one device identity, so the Host sees a single phone across tests.

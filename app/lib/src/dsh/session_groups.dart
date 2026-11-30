@@ -1,42 +1,105 @@
 import 'host_link.dart';
 
-/// One project's sessions: everything the Host reported for a single working
-/// directory.
+/// One project's sessions: either a workspace the Host files sessions under, or
+/// — on a Host that has no workspaces — a single working directory.
 class SessionGroup {
-  SessionGroup({required this.key, required this.sessions});
+  SessionGroup({
+    required this.key,
+    required this.sessions,
+    this.title = '',
+    this.path = '',
+  });
 
-  /// The working directory, or the empty string for sessions that have none.
+  /// The workspace id, or the working directory when there is no workspace.
   final String key;
   final List<SessionSummary> sessions;
+
+  /// What the person called this project on the computer, if anything.
+  final String title;
+
+  /// The folder this project lives in.
+  final String path;
 
   /// Newest activity in this project, which decides where the section sits.
   DateTime get newest => sessions.isEmpty
       ? DateTime.fromMillisecondsSinceEpoch(0)
       : sessions.first.updatedAt;
 
-  /// The folder name a person recognises. The full path would not fit on a
-  /// phone and is shown verbatim below it instead.
-  String get label => key.isEmpty ? '未指定目录' : basename(key);
+  /// The name a person recognises. A workspace title wins because that is what
+  /// the desktop shows; otherwise the folder name, which is what the desktop
+  /// falls back to as well (`ws.title || ws.path || ws.workspaceId`).
+  String get label {
+    if (title.isNotEmpty) return title;
+    if (path.isEmpty) return '未指定目录';
+    return basename(path);
+  }
+
+  /// The dim suffix on the header: the full folder, when the label is a title.
+  String get detail => title.isEmpty || path.isEmpty ? '' : path;
 
   /// How many of this project's sessions are still working.
   int get running => sessions.where((session) => session.running).length;
 }
 
-/// Groups the flat list the Host sends into one section per working directory,
-/// the way the desktop's sidebar does.
+/// Groups the flat list the Host sends into the sections the desktop sidebar
+/// draws: one per workspace, in activity order.
 ///
-/// The Host answers `session/list` in activity order with no project structure
-/// at all, which is why the flat list read as noise: four "未命名会话" rows in a
-/// row, each with a different folder underneath. Grouping here — not on the
-/// Host — keeps the wire protocol unchanged and still gives every session one
-/// home.
+/// This is the fix for a tree that did not match the computer. The Host answers
+/// `session/list` with every record it ever made — 1063 rows on the machine this
+/// was written against — and the phone used to bucket all of them by directory.
+/// The desktop draws none of that: it draws `workspace.sessionIds` and nothing
+/// else, so 551 rows that belong to no workspace sat in the phone's tree and
+/// nowhere on the computer. Those rows are the "未命名会话" the phone showed.
+///
+/// Sections are ordered by their newest session rather than by the order the
+/// Host lists workspaces in (creation order): a phone opening on eighteen idle
+/// projects to reach the one being used right now is not the index anybody
+/// wants. Workspaces with nothing visible are dropped, so the list is only what
+/// it can actually open.
+///
+/// Lives outside the page so it can be tested without a widget tree.
+List<SessionGroup> groupSessionsByWorkspace(
+  List<SessionSummary> sessions,
+  WorkspaceCatalog catalog,
+) {
+  if (catalog.workspaces.isEmpty) return groupSessionsByProject(sessions);
+  // A workspace can list the same id twice; a session can only be drawn once.
+  final drawn = sessions.where((session) => catalog.assigned.contains(session.sessionId)).toSet();
+  final byId = {for (final session in sessions) session.sessionId: session};
+  final groups = <SessionGroup>[];
+  for (final workspace in catalog.workspaces) {
+    final members = <SessionSummary>[];
+    final seen = <String>{};
+    for (final id in workspace.sessionIds) {
+      if (!seen.add(id)) continue;
+      final session = byId[id];
+      if (session == null || !drawn.contains(session)) continue;
+      members.add(session);
+    }
+    if (members.isEmpty) continue;
+    members.sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+    groups.add(
+      SessionGroup(
+        key: workspace.workspaceId,
+        title: workspace.title,
+        path: workspace.path,
+        sessions: members,
+      ),
+    );
+  }
+  groups.sort((a, b) => b.newest.compareTo(a.newest));
+  return groups;
+}
+
+/// Groups the flat list the Host sends into one section per working directory.
+///
+/// Only used when the Host has no workspaces to offer — an older plugin, or a
+/// Host whose `workspace/follow` did not answer. Then the directory is the only
+/// structure there is, and it is better than one flat list.
 ///
 /// Sections are ordered by their newest activity, except that sessions with no
 /// directory always sink to the bottom: they are leftovers, and putting one at
 /// the top because it was touched a minute ago pushes real projects down.
-///
-/// This lives outside the page so it can be tested without a widget tree, and
-/// so the phone's grouping rules stay readable in one place.
 List<SessionGroup> groupSessionsByProject(List<SessionSummary> sessions) {
   final buckets = <String, List<SessionSummary>>{};
   for (final session in sessions) {
@@ -49,13 +112,21 @@ List<SessionGroup> groupSessionsByProject(List<SessionSummary> sessions) {
     // The Host already sorts by activity, but a group is only as recent as its
     // newest member, and that is what decides where the section sits.
     members.sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
-    groups.add(SessionGroup(key: key, sessions: members));
+    groups.add(SessionGroup(key: key, path: key, sessions: members));
   });
   groups.sort((a, b) {
     if (a.key.isEmpty != b.key.isEmpty) return a.key.isEmpty ? 1 : -1;
     return b.newest.compareTo(a.newest);
   });
   return groups;
+}
+
+/// The tree the page draws: workspaces when the Host has them, directories when
+/// it does not.
+List<SessionGroup> sessionTree(List<SessionSummary> sessions, WorkspaceCatalog catalog) {
+  return catalog.workspaces.isEmpty
+      ? groupSessionsByProject(sessions)
+      : groupSessionsByWorkspace(sessions, catalog);
 }
 
 /// The last path segment, for a chat title that fits on one line.
@@ -86,31 +157,38 @@ Set<String> projectsFoldedOnOpen(List<SessionGroup> groups) {
 /// The sessions worth a row on the phone.
 ///
 /// DSH answers `session/list` with every session it ever created, including
-/// placeholders that never became conversations: clicking "new session" and
-/// closing the window leaves a session file whose only content is a header.
-/// Those read `blank: true` and, on the machine this was written against, 8 of
-/// the 14 rows in one folder were exactly that — which is why the phone showed
-/// a column of "未命名会话" that the desktop did not.
-///
-/// The desktop's rule lives in `packages/app-core/src/lib/session-visibility.ts`
-/// (`isVisibleSession`) and is the one copied here:
+/// placeholders that never became conversations and — the case that made the
+/// tree unrecognisable — hundreds of records that belong to no project at all.
+/// The desktop's rule is `sessionVisible` in
+/// `ref/ds-harness-remote/packages/app-core/src/lib/session-visibility.ts` plus
+/// the drawer's workspace partition in
+/// `packages/app-core/src/screens/host-sessions-drawer.tsx`:
 ///
 /// * an agent-spawned session (`origin: 'subagent'`) is never a row of its own;
 /// * a blank session is listed only while it is the session currently open, so
-///   the "new session" button still shows its placeholder while you are in it.
+///   the "new session" button still shows its placeholder while you are in it;
+/// * an archived session is hidden (`filterMode: 'hideArchived'`);
+/// * a session belongs in the sidebar only if some workspace holds it. The
+///   desktop never draws the ones that do not, and neither does this any more.
 ///
-/// A second kind is dropped as well: sessions where a turn began but no person
-/// ever spoke (`lastPromptAt` is null) — DSH delivers start-up context into the
-/// inbox before the first user message, and those sessions are not
-/// conversations. `probe/session-count.mjs` prints every count against a live
-/// Host so none of this has to be taken on faith.
+/// With a [catalog] that lists no workspaces — an older Host, or one that did
+/// not answer `workspace/follow` — there is no membership to test, so the
+/// previous rule stands: keep what somebody has actually sent a message to.
+/// That rule is the one that dropped the ghost shells; it is not good enough on
+/// its own, because it cannot tell a real session apart from a record the Host
+/// started on its own, but it is better than an empty list.
 List<SessionSummary> sessionsWorthShowing(
   List<SessionSummary> sessions, {
   String? currentSessionId,
+  WorkspaceCatalog catalog = WorkspaceCatalog.empty,
 }) {
+  final byWorkspace = catalog.workspaces.isNotEmpty;
+  final assigned = catalog.assigned;
   return sessions.where((session) {
     if (session.spawned) return false;
     if (session.blank) return session.sessionId == currentSessionId;
-    return session.used;
+    if (catalog.archived.contains(session.sessionId)) return false;
+    if (!byWorkspace) return session.used;
+    return assigned.contains(session.sessionId);
   }).toList();
 }

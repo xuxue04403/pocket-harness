@@ -105,10 +105,11 @@ export function apply(ctx, config = {}) {
       // An explicitly configured port is honoured strictly: moving away from a
       // port the operator opened in a firewall would look like a broken install.
       const wanted = config.port
+      const fallback = wanted === undefined
       const port = await current.listen({
         port: wanted ?? DEFAULT_PORT,
         host: config.bindHost ?? '0.0.0.0',
-        fallbackToAnyPort: wanted === undefined,
+        fallbackToAnyPort: fallback,
       })
       // A stop() that arrived while the port was being bound already gave up on
       // this start. Without this check the socket would stay bound with nothing
@@ -118,6 +119,17 @@ export function apply(ctx, config = {}) {
       if (epoch !== mine) {
         await current.close()
         return current
+      }
+      // Only the port that was asked for is reachable from the phone: a fallback
+      // port keeps the relay working but is not the port anyone opened in a
+      // firewall, and a ticket naming it would be stored as the "home" address.
+      // `port: 0` asks for any free port on purpose, so it counts as reachable.
+      state.reachable = !fallback || port === DEFAULT_PORT
+      if (!state.reachable) {
+        ctx.logger?.warn?.(
+          `pocket-harness: port ${DEFAULT_PORT} was taken, so the link server uses ${port}. ` +
+            'Phones reach this Host only through the relay until that port is free.',
+        )
       }
       ctx.logger?.info?.(`pocket-harness: link server listening on port ${port}`)
       dialer = await startRelay(ctx, config, state, current)
@@ -334,6 +346,17 @@ class HostState {
   #loaded = null
 
   /**
+   * Whether the listening port is the one a phone can dial.
+   *
+   * `listen` asks the kernel for any port when 48100 is taken, which keeps the
+   * relay working but leaves the LAN addresses unreachable: 48100 is the port a
+   * firewall was opened for, and a ticket naming a random one would be saved by
+   * every phone as its "home" address. When this is false the ticket carries the
+   * relay only, so a phone goes straight to the path that works.
+   */
+  reachable = true
+
+  /**
    * The most recent ticket, kept so the phone page can render it.
    *
    * It is a separate copy rather than a second read of the credentials record on
@@ -457,7 +480,7 @@ class HostState {
       hostDeviceId: identity.deviceId,
       hostPublicKey: identity.publicKey,
       hostName: this.#hostName,
-      lanEndpoints: lanEndpoints(port),
+      lanEndpoints: this.reachable ? lanEndpoints(port) : [],
       ...relay,
       pairingSecret: record.pairing.secret,
       ttlMs: record.pairing.expiresAt - now,
@@ -489,7 +512,7 @@ class HostState {
       hostDeviceId: identity.deviceId,
       hostPublicKey: identity.publicKey,
       hostName: this.#hostName,
-      lanEndpoints: lanEndpoints(port),
+      lanEndpoints: this.reachable ? lanEndpoints(port) : [],
       ...relay,
       pairingSecret: null,
       ttlMs: PAIRED_TICKET_TTL_MS,
