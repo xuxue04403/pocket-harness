@@ -460,14 +460,10 @@ class UserRow extends TranscriptRow {
   const UserRow({
     required super.seq,
     required this.text,
-    this.injected = false,
     this.images = const [],
   });
 
   final String text;
-
-  /// Whether DSH attributed this to the agent rather than to the person.
-  final bool injected;
 
   /// Images the person attached, in the order they were sent.
   final List<ImageAttachment> images;
@@ -579,17 +575,6 @@ List<TranscriptRow> buildTranscript(Iterable<Object?> records) {
   return rows;
 }
 
-const Set<String> _injectedSources = {
-  'skill',
-  'cron',
-  'subagent',
-  'goal',
-  'hook',
-  'system',
-  'compaction',
-  'file-change',
-};
-
 TranscriptRow? _rowOf(Object? record) {
   if (record is! Map<String, Object?>) return null;
   if (record['type'] != 'event') return null;
@@ -603,15 +588,20 @@ TranscriptRow? _rowOf(Object? record) {
 
   switch (type) {
     case 'user/message':
+      // DSH records model-facing context (instructions, notices, the time
+      // sample, plugin notes) as `user/message` too, and a newer Harness keeps
+      // adding kinds. Only the explicit human source belongs in the transcript;
+      // anything else would read as something the person typed — and it is the
+      // reason a turn used to look like it sent a dozen mystery messages.
+      final source = payload['source'];
+      final kind = source is Map<String, Object?> ? source['kind'] : null;
+      if (kind != 'user') return null;
       final text = _textOf(payload['content']);
       final images = _imagesOf(payload['content']);
       if (text.isEmpty && images.isEmpty) return null;
-      final source = payload['source'];
-      final kind = source is Map<String, Object?> ? '${source['kind']}' : '';
       return UserRow(
         seq: seq.toInt(),
         text: text,
-        injected: _injectedSources.contains(kind),
         images: images,
       );
     case 'assistant/message':

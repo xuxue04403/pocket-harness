@@ -50,13 +50,12 @@ void main() {
       final user = rows[0] as UserRow;
       expect(user.seq, 11);
       expect(user.text, 'what changed?');
-      expect(user.injected, isFalse);
       final assistant = rows[1] as AssistantRow;
       expect(assistant.text, 'here is the answer');
       expect(assistant.reasoning, 'thinking it over');
     });
 
-    test('marks messages DSH attributed to a skill rather than the person', () {
+    test('leaves out the context DSH records on the model side', () {
       final rows = buildTranscript([
         _event('user/message', 4, {
           'content': [
@@ -64,9 +63,30 @@ void main() {
           ],
           'source': {'kind': 'skill'},
         }),
+        _event('user/message', 5, {
+          'content': [
+            {'type': 'text', 'text': '<system-reminder>…</system-reminder>'},
+          ],
+          'source': {'kind': 'runtime-context'},
+        }),
+        _event('user/message', 6, {
+          'content': [
+            {'type': 'text', 'text': 'Time sampled while preparing turn 1'},
+          ],
+          'source': {'kind': 'time-context'},
+        }),
+        _event('user/message', 7, {
+          'content': [
+            {'type': 'text', 'text': 'what changed?'},
+          ],
+          'source': {'kind': 'user'},
+        }),
       ]);
 
-      expect((rows.single as UserRow).injected, isTrue);
+      // Only the person's own message survives: instructions, runtime context,
+      // time stamps and the rest are model-facing material, not conversation.
+      expect(rows, hasLength(1));
+      expect((rows.single as UserRow).text, 'what changed?');
     });
 
     test('renders tool calls and their results', () {
@@ -349,12 +369,33 @@ void main() {
       expect(shown.map((session) => session.sessionId), ['used']);
     });
 
-    test('keeps a session made by the new-session button', () {
+    test('keeps the blank session the person just opened', () {
       // No turn has started, so `blank` is true and there is no prompt yet; the
-      // row must stay or the button looks broken.
-      final shown = sessionsWorthShowing([row('fresh', blank: true)]);
+      // row must stay while it is the open conversation, or the new-session
+      // button looks broken.
+      final shown = sessionsWorthShowing(
+        [row('fresh', blank: true)],
+        currentSessionId: 'fresh',
+      );
 
       expect(shown.map((session) => session.sessionId), ['fresh']);
+    });
+
+    test('never lists blank placeholders left behind by earlier visits', () {
+      // The reported shape: eight rows called 未命名会话, all 8 days old, in a
+      // project whose desktop sidebar showed three conversations. Each was a
+      // shell the Host created for a "new session" tap that was never typed
+      // into, and it stays `blank` forever.
+      final shown = sessionsWorthShowing(
+        [
+          row('mine', lastPromptAt: 5000),
+          row('shell-a', blank: true),
+          row('shell-b', blank: true),
+        ],
+        currentSessionId: 'mine',
+      );
+
+      expect(shown.map((session) => session.sessionId), ['mine']);
     });
 
     test('drops start-up failures: a turn started but nobody ever spoke', () {
@@ -984,7 +1025,7 @@ void _questionTests() {
               },
             },
           ],
-          'source': {'kind': 'human'},
+          'source': {'kind': 'user'},
         }),
       ]);
       final row = rows.single;
@@ -1024,7 +1065,7 @@ void _questionTests() {
           'content': [
             {'type': 'image', 'attachment': {'mediaType': 'image/png'}},
           ],
-          'source': {'kind': 'human'},
+          'source': {'kind': 'user'},
         }),
       ]);
       expect(rows, isEmpty);

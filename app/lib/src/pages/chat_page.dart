@@ -105,13 +105,45 @@ class _ChatPageState extends State<ChatPage> {
   DateTime? _turnStarted;
   Timer? _ticker;
 
+  /// Whether the next layout change should keep the transcript at its tail.
+  ///
+  /// The offset is only correct for one particular extent: opening the keyboard,
+  /// collapsing the todo panel or a message growing all change the extent under
+  /// a pinned scroll position. Without re-pinning, the list stays at the old
+  /// offset — which past the new end reads as an empty page until the person
+  /// drags it back.
+  bool _tailPinned = true;
+
   @override
   void initState() {
     super.initState();
+    _scroll.addListener(_trackTail);
     _start();
     _listenForQuestions();
     unawaited(_loadSelection());
     unawaited(_loadTodos());
+  }
+
+  /// Keeps [_tailPinned] honest: only the person's own scrolling moves it.
+  void _trackTail() {
+    if (!_scroll.hasClients) return;
+    _tailPinned = followsTail(_scroll.offset, _scroll.position.maxScrollExtent);
+  }
+
+  /// Re-pins the tail when the list's extent changes without a scroll.
+  ///
+  /// A resize is not a scroll: the position keeps its old offset, which after
+  /// the extent shrinks sits past the last row and shows nothing.
+  bool _onScrollMetrics(ScrollMetricsNotification notification) {
+    if (!_tailPinned) return false;
+    final metrics = notification.metrics;
+    if (metrics.maxScrollExtent <= 0) return false;
+    if ((metrics.pixels - metrics.maxScrollExtent).abs() < 0.5) return false;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_scroll.hasClients || !_tailPinned) return;
+      _scroll.jumpTo(_scroll.position.maxScrollExtent);
+    });
+    return false;
   }
 
   /// Starts or stops the one-second clock that drives the running-turn footer.
@@ -408,6 +440,7 @@ class _ChatPageState extends State<ChatPage> {
     if (!force && _scroll.hasClients && !followsTail(_scroll.offset, _scroll.position.maxScrollExtent)) {
       return;
     }
+    _tailPinned = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!_scroll.hasClients) return;
       _scroll.animateTo(
@@ -655,28 +688,31 @@ class _ChatPageState extends State<ChatPage> {
   }
 
   Widget _body() {
-    if (_loading) return const Center(child: CircularProgressIndicator());
+    if (_loading) return const _LoadingTranscript();
     final draft = _draft;
     final showDraft = draft != null && !draft.isEmpty;
     final running = _turnStarted;
     if (_rows.isEmpty && !showDraft && running == null) return const _EmptyTranscript();
     final count = _rows.length + (showDraft ? 1 : 0) + (running != null ? 1 : 0);
-    return ListView.builder(
-      controller: _scroll,
-      padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
-      itemCount: count,
-      itemBuilder: (context, index) {
-        if (index < _rows.length) {
-          return _TranscriptTile(
-            row: _rows[index],
-            link: widget.link,
-            sessionId: widget.sessionId,
-            onLoadOlder: index == 0 ? _loadOlder : null,
-          );
-        }
-        if (showDraft && index == _rows.length) return _LiveTile(draft: draft);
-        return _RunningFooter(started: running!, onStop: _cancel);
-      },
+    return NotificationListener<ScrollMetricsNotification>(
+      onNotification: _onScrollMetrics,
+      child: ListView.builder(
+        controller: _scroll,
+        padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+        itemCount: count,
+        itemBuilder: (context, index) {
+          if (index < _rows.length) {
+            return _TranscriptTile(
+              row: _rows[index],
+              link: widget.link,
+              sessionId: widget.sessionId,
+              onLoadOlder: index == 0 ? _loadOlder : null,
+            );
+          }
+          if (showDraft && index == _rows.length) return _LiveTile(draft: draft);
+          return _RunningFooter(started: running!, onStop: _cancel);
+        },
+      ),
     );
   }
 }
@@ -802,21 +838,24 @@ class _TranscriptTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final child = switch (row) {
-      UserRow(:final text, :final injected, :final images) => _Bubble(
+      UserRow(:final text, :final images) => _Bubble(
         alignEnd: true,
-        muted: injected,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.end,
           mainAxisSize: MainAxisSize.min,
           children: [
             if (images.isNotEmpty)
               _AttachmentStrip(sessionId: sessionId, link: link, images: images),
-            if (text.isNotEmpty) Text(text, style: theme.textTheme.bodyMedium),
+            if (text.isNotEmpty)
+              Text(
+                text,
+                style: theme.textTheme.bodyLarge?.copyWith(height: 1.5),
+              ),
           ],
         ),
       ),
       AssistantRow(:final text, :final reasoning, :final images) => Padding(
-        padding: const EdgeInsets.symmetric(vertical: 2),
+        padding: const EdgeInsets.fromLTRB(2, 10, 2, 2),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -1053,26 +1092,27 @@ class _RunningFooter extends StatelessWidget {
 }
 
 class _Bubble extends StatelessWidget {
-  const _Bubble({required this.alignEnd, required this.child, this.muted = false});
+  const _Bubble({required this.alignEnd, required this.child});
 
   final bool alignEnd;
   final Widget child;
-  final bool muted;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final background = alignEnd
-        ? theme.colorScheme.primaryContainer
-        : theme.colorScheme.surfaceContainerHigh;
     return Align(
       alignment: alignEnd ? Alignment.centerRight : Alignment.centerLeft,
       child: Container(
-        constraints: BoxConstraints(maxWidth: MediaQuery.sizeOf(context).width * 0.86),
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        constraints: BoxConstraints(maxWidth: MediaQuery.sizeOf(context).width * 0.84),
+        padding: const EdgeInsets.fromLTRB(14, 11, 14, 11),
         decoration: BoxDecoration(
-          color: muted ? theme.colorScheme.surfaceContainerHighest : background,
-          borderRadius: BorderRadius.circular(14),
+          color: theme.colorScheme.primaryContainer,
+          borderRadius: BorderRadius.only(
+            topLeft: const Radius.circular(18),
+            topRight: const Radius.circular(18),
+            bottomLeft: const Radius.circular(18),
+            bottomRight: Radius.circular(alignEnd ? 6 : 18),
+          ),
         ),
         child: child,
       ),
@@ -1452,6 +1492,38 @@ class _ErrorBanner extends StatelessWidget {
       child: Text(
         message,
         style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onErrorContainer),
+      ),
+    );
+  }
+}
+
+class _LoadingTranscript extends StatelessWidget {
+  const _LoadingTranscript();
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(32),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const SizedBox(
+              width: 20,
+              height: 20,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            ),
+            const SizedBox(height: 14),
+            Text('正在加载会话…', style: theme.textTheme.titleSmall),
+            const SizedBox(height: 4),
+            Text(
+              '长会话要从电脑读回来，可能需要几秒。',
+              textAlign: TextAlign.center,
+              style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.outline),
+            ),
+          ],
+        ),
       ),
     );
   }

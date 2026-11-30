@@ -48,17 +48,8 @@ class _PocketHarnessAppState extends State<PocketHarnessApp> {
     return MaterialApp(
       title: 'Pocket Harness',
       debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF1F6F5C)),
-        useMaterial3: true,
-      ),
-      darkTheme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(
-          seedColor: const Color(0xFF1F6F5C),
-          brightness: Brightness.dark,
-        ),
-        useMaterial3: true,
-      ),
+      theme: _theme(Brightness.light),
+      darkTheme: _theme(Brightness.dark),
       home: FutureBuilder<HostStore>(
         future: _store,
         builder: (context, snapshot) {
@@ -70,6 +61,44 @@ class _PocketHarnessAppState extends State<PocketHarnessApp> {
           }
           return HostsPage(store: snapshot.data!);
         },
+      ),
+    );
+  }
+
+  /// One theme for both brightnesses.
+  ///
+  /// The stock M3 type scale is tuned for a desktop window: on a phone the body
+  /// text is small, the line spacing is tight, and long Chinese paragraphs read
+  /// as a wall. Raising the body size and line height is most of what makes the
+  /// screens look like an app rather than a debug view.
+  static ThemeData _theme(Brightness brightness) {
+    const seed = Color(0xFF1F6F5C);
+    final scheme = ColorScheme.fromSeed(seedColor: seed, brightness: brightness);
+    final base = ThemeData(colorScheme: scheme, useMaterial3: true);
+    final text = base.textTheme;
+    return base.copyWith(
+      scaffoldBackgroundColor: scheme.surface,
+      appBarTheme: AppBarTheme(
+        backgroundColor: scheme.surface,
+        surfaceTintColor: Colors.transparent,
+        scrolledUnderElevation: 0.5,
+        titleTextStyle: text.titleLarge?.copyWith(
+          fontWeight: FontWeight.w700,
+          letterSpacing: -0.2,
+          color: scheme.onSurface,
+        ),
+      ),
+      textTheme: text.copyWith(
+        titleLarge: text.titleLarge?.copyWith(fontWeight: FontWeight.w700, letterSpacing: -0.2),
+        titleMedium: text.titleMedium?.copyWith(fontWeight: FontWeight.w600),
+        bodyLarge: text.bodyLarge?.copyWith(fontSize: 15.5, height: 1.55),
+        bodyMedium: text.bodyMedium?.copyWith(fontSize: 14.5, height: 1.55),
+        bodySmall: text.bodySmall?.copyWith(fontSize: 12.5, height: 1.45),
+        labelLarge: text.labelLarge?.copyWith(fontWeight: FontWeight.w600),
+      ),
+      snackBarTheme: SnackBarThemeData(
+        behavior: SnackBarBehavior.floating,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
       ),
     );
   }

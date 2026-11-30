@@ -85,38 +85,32 @@ Set<String> projectsFoldedOnOpen(List<SessionGroup> groups) {
 
 /// The sessions worth a row on the phone.
 ///
-/// DSH answers `session/list` with every session it ever created — 955 of them
-/// on the machine this was written against. A folder where the desktop listed
-/// one conversation came back with nine, which read as the phone and the
-/// computer disagreeing about the same folder.
+/// DSH answers `session/list` with every session it ever created, including
+/// placeholders that never became conversations: clicking "new session" and
+/// closing the window leaves a session file whose only content is a header.
+/// Those read `blank: true` and, on the machine this was written against, 8 of
+/// the 14 rows in one folder were exactly that — which is why the phone showed
+/// a column of "未命名会话" that the desktop did not.
 ///
-/// Seven of those nine are start-up failures, not conversations: the same
-/// system prompt was delivered into eight fresh sessions in an hour, each turn
-/// began, and no agent was ever bound. Their signature is precise — a turn has
-/// started (so the Host's `blank` is already false) but no message ever arrived
-/// from a person (`lastPromptAt` is still null, because the prompt was spliced
-/// into the inbox rather than sent by the user).
+/// The desktop's rule lives in `packages/app-core/src/lib/session-visibility.ts`
+/// (`isVisibleSession`) and is the one copied here:
 ///
-/// The first attempt filtered on `agentAvailable`, which was wrong twice over:
-/// it means "an agent is attached right now", so it reads false for every
-/// session after the Host restarts, and it would have emptied the list on a
-/// fresh boot. `blank` alone is wrong the other way — a session made by the
-/// "new session" button is blank until the first message and must stay on
-/// screen, or the button looks broken.
+/// * an agent-spawned session (`origin: 'subagent'`) is never a row of its own;
+/// * a blank session is listed only while it is the session currently open, so
+///   the "new session" button still shows its placeholder while you are in it.
 ///
-/// So: a session stays when somebody has talked to it, or when nothing has
-/// happened in it yet. Two kinds are dropped — "a turn started and no person
-/// ever spoke", and anything an agent spawned for itself. `probe/session-count.mjs`
-/// prints these counts against a live Host so none of this has to be taken on
-/// faith.
-///
-/// The subagent rule comes straight from the desktop's `sessionVisible`:
-/// `if (session.origin === 'subagent') return false`. Of 957 rows on the machine
-/// this was written against, 334 are subagent sessions, and they *do* carry a
-/// `lastPromptAt` (their parent wrote the prompt), so without this they would
-/// all appear as top-level conversations in the phone's tree.
-List<SessionSummary> sessionsWorthShowing(List<SessionSummary> sessions) {
-  return sessions
-      .where((session) => !session.spawned && (session.used || session.blank))
-      .toList();
+/// A second kind is dropped as well: sessions where a turn began but no person
+/// ever spoke (`lastPromptAt` is null) — DSH delivers start-up context into the
+/// inbox before the first user message, and those sessions are not
+/// conversations. `probe/session-count.mjs` prints every count against a live
+/// Host so none of this has to be taken on faith.
+List<SessionSummary> sessionsWorthShowing(
+  List<SessionSummary> sessions, {
+  String? currentSessionId,
+}) {
+  return sessions.where((session) {
+    if (session.spawned) return false;
+    if (session.blank) return session.sessionId == currentSessionId;
+    return session.used;
+  }).toList();
 }

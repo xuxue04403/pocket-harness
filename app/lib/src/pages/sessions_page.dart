@@ -42,8 +42,24 @@ class _SessionsPageState extends State<SessionsPage> {
   /// path each time is the common annoyance this removes.
   String? _lastCwd;
 
+  /// The last session this page opened.
+  ///
+  /// It is what keeps a just-created placeholder visible: a blank session only
+  /// has a row while it is the open conversation, the same rule the desktop
+  /// uses. Every other blank session — the shells "new session" leaves behind
+  /// when nothing is ever typed — stays out of the tree.
+  String? _currentSessionId;
+
   /// The last list the Host returned, so the search page can name its hits.
   List<SessionSummary> _loaded = const [];
+
+  /// The last tree that arrived, kept across refreshes.
+  ///
+  /// A refresh costs a fresh Noise handshake plus `session/list` over a thousand
+  /// records, and returning from a chat triggers one. Without this the page
+  /// flashes its spinner and an empty body for the whole round trip, which reads
+  /// as "the app forgot my sessions".
+  List<SessionSummary>? _last;
 
   /// Projects the person folded shut. Kept by directory rather than by index so
   /// a refresh that reorders the tree does not open what was just closed.
@@ -90,11 +106,15 @@ class _SessionsPageState extends State<SessionsPage> {
       // `session/list` carries every record the Host ever made, seed rows and
       // abandoned ones included: a folder the desktop shows one session for
       // came back as nine here. Show what the sidebar shows.
-      final sessions = sessionsWorthShowing(await link.sessions());
+      final sessions = sessionsWorthShowing(
+        await link.sessions(),
+        currentSessionId: _currentSessionId,
+      );
       _seedCollapsed(sessions);
       // Kept for the search page, which labels a hit with the title a person
       // knows rather than a session id.
       _loaded = sessions;
+      setState(() => _last = sessions);
       for (final session in sessions) {
         if (session.cwd != null && session.cwd!.isNotEmpty) {
           _lastCwd = session.cwd;
@@ -155,13 +175,58 @@ class _SessionsPageState extends State<SessionsPage> {
   }
 
   Future<void> _refresh() async {
+    // A refresh on a live connection is just another `session/list`; rebuilding
+    // the link for it is what made returning from a chat take seconds.
+    final link = _link;
+    if (link != null && await _relist(link)) return;
     // setState's callback must be synchronous: handing it the future itself
     // trips the framework's own assertion and leaves the list stale.
     final pending = _load();
     setState(() {
       _sessions = pending;
     });
-    await pending;
+    try {
+      await pending;
+    } on Object {
+      // With a previous tree still on screen the failure would otherwise be
+      // invisible: say it out loud instead of showing yesterday's list as if it
+      // were current.
+      if (!mounted || _last == null) return;
+      final error = _error;
+      if (error == null) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(error)));
+    }
+  }
+
+  /// Refreshes the tree over the connection already open.
+  ///
+  /// Returns false when the link cannot answer, which is the only case that
+  /// needs the full reconnect in [_load]: a closed or expired link would fail
+  /// the same way on every retry.
+  Future<bool> _relist(HostLink link) async {
+    try {
+      final sessions = sessionsWorthShowing(
+        await link.sessions(),
+        currentSessionId: _currentSessionId,
+      );
+      if (!mounted) return true;
+      _seedCollapsed(sessions);
+      _loaded = sessions;
+      for (final session in sessions) {
+        if (session.cwd != null && session.cwd!.isNotEmpty) {
+          _lastCwd = session.cwd;
+          break;
+        }
+      }
+      setState(() {
+        _error = null;
+        _last = sessions;
+      });
+      return true;
+    } on Object {
+      if (mounted) setState(() => _link = null);
+      return false;
+    }
   }
 
   Future<void> _create() async {
@@ -189,6 +254,7 @@ class _SessionsPageState extends State<SessionsPage> {
   Future<void> _open(String sessionId, String title, {String? cwd}) async {
     final link = _link;
     if (link == null) return;
+    setState(() => _currentSessionId = sessionId);
     await Navigator.of(context).push(
       MaterialPageRoute(
         builder: (_) =>
@@ -229,6 +295,7 @@ class _SessionsPageState extends State<SessionsPage> {
   Future<void> _openFromSearch(BuildContext context, String sessionId, String title) async {
     final link = _link;
     if (link == null) return;
+    setState(() => _currentSessionId = sessionId);
     await Navigator.of(context).push(
       MaterialPageRoute(
           builder: (_) =>
@@ -315,16 +382,20 @@ class _SessionsPageState extends State<SessionsPage> {
       body: FutureBuilder<List<SessionSummary>>(
         future: _sessions,
         builder: (context, snapshot) {
-          if (snapshot.connectionState == ConnectionState.waiting) {
+          // Keep the last tree on screen while a new one is in flight; only a
+          // page with nothing to show yet gets the bare spinner. [_last] wins
+          // over the snapshot because a refresh on the live connection updates
+          // it without replacing the future.
+          final sessions = _last ?? snapshot.data;
+          if (sessions == null) {
+            if (snapshot.hasError) {
+              return _ConnectionProblem(
+                message: _error ?? _describe(snapshot.error!),
+                onRetry: _refresh,
+              );
+            }
             return const Center(child: CircularProgressIndicator());
           }
-          if (snapshot.hasError) {
-            return _ConnectionProblem(
-              message: _error ?? _describe(snapshot.error!),
-              onRetry: _refresh,
-            );
-          }
-          final sessions = snapshot.data ?? const <SessionSummary>[];
           if (sessions.isEmpty) {
             return _NoSessions(onCreate: _link == null ? null : _create);
           }
@@ -398,8 +469,9 @@ class _ProjectSection extends StatelessWidget {
       children: [
         InkWell(
           onTap: onToggle,
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(8, 10, 12, 10),
+          child: Container(
+            color: palette.surfaceContainerLow,
+            padding: const EdgeInsets.fromLTRB(8, 11, 12, 11),
             child: Row(
               children: [
                 Icon(
@@ -410,8 +482,8 @@ class _ProjectSection extends StatelessWidget {
                 const SizedBox(width: 2),
                 Icon(
                   group.key.isEmpty ? Icons.inbox_outlined : Icons.folder_outlined,
-                  size: 17,
-                  color: palette.onSurfaceVariant,
+                  size: 18,
+                  color: palette.primary,
                 ),
                 const SizedBox(width: 6),
                 Flexible(
@@ -419,7 +491,7 @@ class _ProjectSection extends StatelessWidget {
                     group.label,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.bodyMedium?.copyWith(
+                    style: theme.textTheme.bodyLarge?.copyWith(
                       fontWeight: FontWeight.w600,
                     ),
                   ),
@@ -559,31 +631,30 @@ class _SessionRow extends StatelessWidget {
       onTap: onTap,
       onLongPress: onLongPress,
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(14, 9, 16, 9),
+        padding: const EdgeInsets.fromLTRB(14, 11, 16, 11),
         child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Padding(
-              padding: const EdgeInsets.only(top: 3),
-              child: session.running
-                  ? const SizedBox(
-                      width: 12,
-                      height: 12,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : Icon(
-                      Icons.chat_bubble_outline,
-                      size: 14,
-                      color: palette.onSurfaceVariant,
-                    ),
-            ),
-            const SizedBox(width: 8),
+            if (session.running)
+              const SizedBox(
+                width: 13,
+                height: 13,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              )
+            else
+              Icon(
+                Icons.chat_bubble_outline,
+                size: 15,
+                color: palette.outline,
+              ),
+            const SizedBox(width: 10),
             Expanded(
               child: Text(
                 session.title,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: theme.textTheme.bodyMedium,
+                style: theme.textTheme.bodyLarge?.copyWith(
+                  fontWeight: FontWeight.w500,
+                ),
               ),
             ),
             const SizedBox(width: 8),
