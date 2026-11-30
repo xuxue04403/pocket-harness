@@ -166,3 +166,6 @@ probe/_gradle/
 probe/_wsdump.json
 probe/_sp.json
 
+
+# npm pack 的中间产物（发版时才生成）
+probe/_pack/
