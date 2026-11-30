@@ -1254,6 +1254,9 @@ class _ToolCardState extends State<_ToolCard> {
   }
 }
 
+/// The secondary things the composer can put into a message.
+enum _ComposerAction { image, skill, steer }
+
 class _Composer extends StatelessWidget {
   const _Composer({
     required this.controller,
@@ -1288,7 +1291,11 @@ class _Composer extends StatelessWidget {
                 maxLines: 5,
                 textInputAction: TextInputAction.newline,
                 decoration: InputDecoration(
+                  // An empty field used to grow to two lines because the hint
+                  // wrapped, which made the whole composer taller than a real
+                  // one-line message; one line keeps the resting height honest.
                   hintText: '给电脑上的智能体发消息',
+                  hintMaxLines: 1,
                   filled: true,
                   fillColor: theme.colorScheme.surfaceContainerHigh,
                   border: OutlineInputBorder(
@@ -1299,16 +1306,53 @@ class _Composer extends StatelessWidget {
                 ),
               ),
             ),
-            const SizedBox(width: 8),
-            IconButton(
-              onPressed: onImage,
-              icon: const Icon(Icons.image_outlined),
-              tooltip: '插入图片',
-            ),
-            IconButton(
-              onPressed: onSkill,
-              icon: const Icon(Icons.auto_awesome_outlined),
-              tooltip: '插入技能',
+            // Three of these four actions are things you reach for once there is
+            // a message to attach them to, not while writing one, and each took a
+            // full 48dp slot out of this row: the field was left with barely half
+            // the width and even the hint had to wrap to fit. They hang off one
+            // menu now, so the row is the text plus the button that sends it.
+            PopupMenuButton<_ComposerAction>(
+              tooltip: '更多输入方式',
+              icon: const Icon(Icons.add_circle_outline),
+              onSelected: (action) {
+                switch (action) {
+                  case _ComposerAction.image:
+                    onImage();
+                    break;
+                  case _ComposerAction.skill:
+                    onSkill();
+                    break;
+                  case _ComposerAction.steer:
+                    onSteer();
+                    break;
+                }
+              },
+              itemBuilder: (context) => const [
+                PopupMenuItem(
+                  value: _ComposerAction.image,
+                  child: ListTile(
+                    leading: Icon(Icons.image_outlined),
+                    title: Text('插入图片'),
+                    contentPadding: EdgeInsets.zero,
+                  ),
+                ),
+                PopupMenuItem(
+                  value: _ComposerAction.skill,
+                  child: ListTile(
+                    leading: Icon(Icons.auto_awesome_outlined),
+                    title: Text('插入技能'),
+                    contentPadding: EdgeInsets.zero,
+                  ),
+                ),
+                PopupMenuItem(
+                  value: _ComposerAction.steer,
+                  child: ListTile(
+                    leading: Icon(Icons.bolt),
+                    title: Text('插入到当前轮次'),
+                    contentPadding: EdgeInsets.zero,
+                  ),
+                ),
+              ],
             ),
             if (sending)
               const Padding(
@@ -1321,11 +1365,6 @@ class _Composer extends StatelessWidget {
                 icon: const Icon(Icons.send),
                 tooltip: '发送',
               ),
-            IconButton(
-              onPressed: onSteer,
-              icon: const Icon(Icons.bolt),
-              tooltip: '插入到当前轮次',
-            ),
           ],
         ),
       ),
